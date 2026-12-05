@@ -1,0 +1,188 @@
+name: build-paseo-arm64
+
+# Builds an unofficial Linux arm64 .deb of getpaseo/paseo and publishes it, with the
+# electron-updater feed (latest-linux-arm64.yml) pointing at this repository, so the
+# desktop app's in-app update check works on arm64 Linux. Upstream publishes no such build.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build, for example v0.19.1. Empty builds the latest stable release."
+        required: false
+        default: ""
+      force:
+        description: "Rebuild and replace the release even if it already exists"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "23 */6 * * *"
+
+permissions: {}
+
+concurrency:
+  group: build-paseo-arm64
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: getpaseo/paseo
+
+jobs:
+  detect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      build: ${{ steps.pick.outputs.build }}
+      latest: ${{ steps.pick.outputs.latest }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            tag="$(gh release list -R "$UPSTREAM" --exclude-pre-releases --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')"
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::not a stable upstream tag: $tag"
+            exit 1
+          fi
+          # The upstream tag must really exist as a published, non-draft, non-prerelease release.
+          gh release view "$tag" -R "$UPSTREAM" --json isDraft,isPrerelease \
+            --jq 'if .isDraft or .isPrerelease then error("draft or prerelease") else "ok" end' >/dev/null
+
+          build=true
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${INPUT_FORCE:-false}" != "true" ]; then
+            build=false
+          fi
+
+          # Mark this release as "latest" only when it is the highest version we publish.
+          existing="$(gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' || true)"
+          highest="$(printf '%s\n%s\n' "$tag" "$existing" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          latest=false
+          if [ "$highest" = "$tag" ]; then latest=true; fi
+
+          {
+            echo "tag=$tag"
+            echo "build=$build"
+            echo "latest=$latest"
+          } >> "$GITHUB_OUTPUT"
+          echo "upstream tag: $tag | build: $build | latest: $latest" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.build == 'true'
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.detect.outputs.tag }}
+      MARK_LATEST: ${{ needs.detect.outputs.latest }}
+    steps:
+      - name: Check out upstream source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: getpaseo/paseo
+          ref: ${{ needs.detect.outputs.tag }}
+          path: src
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Install packaged-app smoke dependencies
+        run: sudo apt-get update && sudo apt-get install -y xvfb xauth
+
+      - name: Install JS dependencies
+        working-directory: src
+        run: npm ci --no-audit --no-fund || npm ci --no-audit --no-fund || npm ci --no-audit --no-fund
+
+      - name: Build Linux arm64 deb
+        working-directory: src
+        env:
+          # Metro's jest workers run out of memory on the generated ws-outbound.aot.js
+          # validator with the default heap; upstream CI raises it the same way.
+          NODE_OPTIONS: --max-old-space-size=8192
+          PASEO_DESKTOP_SMOKE: "1"
+          PASEO_DESKTOP_SMOKE_ARTIFACT_DIR: ${{ runner.temp }}/desktop-smoke
+        run: |
+          set -euo pipefail
+          npm run build:desktop -- --publish never --linux deb --arm64 \
+            "-c.publish.owner=${GITHUB_REPOSITORY_OWNER}" \
+            "-c.publish.repo=${GITHUB_REPOSITORY#*/}"
+
+      - name: Show smoke diagnostics on failure
+        if: failure()
+        run: |
+          ls -la "${RUNNER_TEMP}/desktop-smoke" 2>/dev/null || true
+          find "${RUNNER_TEMP}/desktop-smoke" -type f -name '*.log' -print -exec tail -n 40 {} \; 2>/dev/null | head -n 200 || true
+
+      - name: Verify package and update feed
+        working-directory: src/packages/desktop/release
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          deb="Paseo-${ver}-arm64.deb"
+          test -f "$deb"
+          test -f latest-linux-arm64.yml
+          [ "$(dpkg-deb -f "$deb" Package)" = "paseo" ]
+          [ "$(dpkg-deb -f "$deb" Version)" = "$ver" ]
+          [ "$(dpkg-deb -f "$deb" Architecture)" = "arm64" ]
+
+          tmp="$(mktemp -d)"
+          dpkg-deb --fsys-tarfile "$deb" | tar -x -C "$tmp" ./opt/Paseo/resources/app-update.yml
+          grep -qx "owner: ${GITHUB_REPOSITORY_OWNER}" "$tmp/opt/Paseo/resources/app-update.yml"
+          grep -qx "repo: ${GITHUB_REPOSITORY#*/}" "$tmp/opt/Paseo/resources/app-update.yml"
+          grep -qx "provider: github" "$tmp/opt/Paseo/resources/app-update.yml"
+
+          grep -qx "version: ${ver}" latest-linux-arm64.yml
+          actual="$(python3 -c 'import base64,hashlib,sys; print(base64.b64encode(hashlib.sha512(open(sys.argv[1],"rb").read()).digest()).decode())' "$deb")"
+          grep -qF "sha512: ${actual}" latest-linux-arm64.yml
+
+          out="${RUNNER_TEMP}/out"
+          mkdir -p "$out"
+          cp "$deb" latest-linux-arm64.yml "$out/"
+          cp ../../../LICENSE "$out/LICENSE-paseo.txt"
+          ls -la "$out"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/out/*.deb
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/out"
+          src_sha="$(git -C "${GITHUB_WORKSPACE}/src" rev-parse HEAD)"
+          notes="Unofficial Linux arm64 build of Paseo ${TAG}.
+
+          - Upstream release: https://github.com/${UPSTREAM}/releases/tag/${TAG}
+          - Source commit: https://github.com/${UPSTREAM}/commit/${src_sha}
+          - Build run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - The update feed in this build points at ${GITHUB_REPOSITORY}, not at upstream.
+          - Verify provenance: gh attestation verify Paseo-*-arm64.deb -R ${GITHUB_REPOSITORY}
+          - Paseo is licensed under Apache-2.0 (see LICENSE-paseo.txt). This is not an official release."
+
+          # An existing release here means a forced rebuild: replace it.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --yes --cleanup-tag
+          fi
+          gh release create "$TAG" --draft --target "${GITHUB_SHA}" \
+            --title "Paseo ${TAG} (arm64, unofficial)" --notes "$notes" \
+            "Paseo-${TAG#v}-arm64.deb" latest-linux-arm64.yml LICENSE-paseo.txt
+          gh release edit "$TAG" --draft=false --latest="${MARK_LATEST}"
+          echo "published ${TAG} (latest=${MARK_LATEST})" >> "$GITHUB_STEP_SUMMARY"

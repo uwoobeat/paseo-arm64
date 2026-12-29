@@ -11,6 +11,10 @@ on:
         description: "Upstream tag to build, for example v0.19.1. Empty builds the latest stable release."
         required: false
         default: ""
+      artifact_only:
+        description: "Build an attested recovery artifact only; never create, replace or delete a release"
+        type: boolean
+        default: false
       force:
         description: "Rebuild and replace the release even if it already exists"
         type: boolean
@@ -43,6 +47,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_FORCE: ${{ inputs.force }}
+          ARTIFACT_ONLY: ${{ inputs.artifact_only }}
         run: |
           set -euo pipefail
           tag="${INPUT_TAG:-}"
@@ -58,7 +63,7 @@ jobs:
             --jq 'if .isDraft or .isPrerelease then error("draft or prerelease") else "ok" end' >/dev/null
 
           build=true
-          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${INPUT_FORCE:-false}" != "true" ]; then
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${INPUT_FORCE:-false}" != "true" ] && [ "${ARTIFACT_ONLY:-false}" != "true" ]; then
             build=false
           fi
 
@@ -88,6 +93,12 @@ jobs:
       TAG: ${{ needs.detect.outputs.tag }}
       MARK_LATEST: ${{ needs.detect.outputs.latest }}
     steps:
+      - name: Check out feed patch and package tests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: pipeline
+          persist-credentials: false
+
       - name: Check out upstream source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,6 +111,10 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
+
+      - name: Select the unofficial feed only for stable Linux arm64
+        working-directory: src
+        run: node ../pipeline/scripts/patch-feed.mjs
 
       - name: Install packaged-app smoke dependencies
         run: sudo apt-get update && sudo apt-get install -y xvfb xauth
@@ -141,7 +156,9 @@ jobs:
           [ "$(dpkg-deb -f "$deb" Architecture)" = "arm64" ]
 
           tmp="$(mktemp -d)"
-          dpkg-deb --fsys-tarfile "$deb" | tar -x -C "$tmp" ./opt/Paseo/resources/app-update.yml
+          trap 'rm -rf -- "$tmp"' EXIT
+          dpkg-deb --fsys-tarfile "$deb" | tar -x -C "$tmp" \
+            ./opt/Paseo/resources/{app-update.yml,app.asar,package-type}
           grep -qx "owner: ${GITHUB_REPOSITORY_OWNER}" "$tmp/opt/Paseo/resources/app-update.yml"
           grep -qx "repo: ${GITHUB_REPOSITORY#*/}" "$tmp/opt/Paseo/resources/app-update.yml"
           grep -qx "provider: github" "$tmp/opt/Paseo/resources/app-update.yml"
@@ -149,6 +166,10 @@ jobs:
           grep -qx "version: ${ver}" latest-linux-arm64.yml
           actual="$(python3 -c 'import base64,hashlib,sys; print(base64.b64encode(hashlib.sha512(open(sys.argv[1],"rb").read()).digest()).decode())' "$deb")"
           grep -qF "sha512: ${actual}" latest-linux-arm64.yml
+
+          # Load the bundled updater, mock only HTTP, and exercise a real .deb download locally.
+          (cd .. && node "$GITHUB_WORKSPACE/pipeline/scripts/check-feed.cjs" \
+            "$tmp/opt/Paseo/resources" "$OLDPWD")
 
           out="${RUNNER_TEMP}/out"
           mkdir -p "$out"
@@ -161,8 +182,20 @@ jobs:
         with:
           subject-path: ${{ runner.temp }}/out/*.deb
 
+      - name: Upload recovery artifact
+        if: inputs.artifact_only == true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paseo-arm64-recovery-${{ env.TAG }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
       - name: Publish release
+        if: inputs.artifact_only != true
         env:
+          FORCE: ${{ inputs.force }}
           GH_TOKEN: ${{ github.token }}
           # The step runs outside a git checkout, so gh cannot infer the repository.
           GH_REPO: ${{ github.repository }}
@@ -175,12 +208,14 @@ jobs:
           - Upstream release: https://github.com/${UPSTREAM}/releases/tag/${TAG}
           - Source commit: https://github.com/${UPSTREAM}/commit/${src_sha}
           - Build run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
-          - The update feed in this build points at ${GITHUB_REPOSITORY}, not at upstream.
+          - Modified from upstream: stable Linux arm64 updates use ${GITHUB_REPOSITORY}.
+          - Patch: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/scripts/patch-feed.mjs
           - Verify provenance: gh attestation verify Paseo-*-arm64.deb -R ${GITHUB_REPOSITORY}
           - Paseo is licensed under Apache-2.0 (see LICENSE-paseo.txt). This is not an official release."
 
           # An existing release here means a forced rebuild: replace it.
           if gh release view "$TAG" >/dev/null 2>&1; then
+            [ "${FORCE:-false}" = true ] || { echo "Refusing to replace existing release"; exit 1; }
             gh release delete "$TAG" --yes --cleanup-tag
           fi
           gh release create "$TAG" --draft --target "${GITHUB_SHA}" \

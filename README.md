@@ -12,8 +12,16 @@ up to date.
 
 This repository builds each upstream stable release natively on a GitHub arm64 runner and
 publishes the `.deb` together with `latest-linux-arm64.yml`. The build bakes this repository
-into the app's update feed (`-c.publish.owner` / `-c.publish.repo`), so an installed build
-sees new releases from here.
+into both the packaged configuration and the stable Linux arm64 runtime. The build applies
+a narrow source change before compilation; if the upstream code changes, the build stops
+for review. Nightly builds are not provided here.
+
+**Recovery for v0.22.0 through the original v0.23.0:** those builds override the packaged
+feed at runtime and cannot discover a fix themselves. Install a verified fixed build once
+by hand. The original v0.23.0 release is not a fix. For a non-publishing rebuild, run the
+workflow with `artifact_only=true` and an explicit upstream tag. Download the recovery
+artifact from that run (retained 14 days) and verify the extracted deb before installing.
+This does not replace existing releases or change Latest.
 
 ## How it works
 
@@ -23,13 +31,15 @@ sees new releases from here.
   `npm run build:desktop -- --publish never --linux deb --arm64` with the feed overridden.
 - The upstream packaged-app smoke test runs under Xvfb as part of the build.
 - Before publishing, the workflow checks package name, version, architecture, the baked
-  feed and the SHA-512 in the feed file, then attests build provenance.
+  feed and the SHA-512 in the feed file. It runs the packaged feed code and DebUpdater
+  against simulated GitHub HTTP responses to check the actual URLs, version selection,
+  channel switching and download checksum before attesting build provenance.
 - The release is created as a draft, filled with assets, then published, so the feed is
   never visible half-uploaded.
 
 ## Install and verify
 
-Download `Paseo-<version>-arm64.deb` from the latest release.
+Download `Paseo-<version>-arm64.deb` from a fixed release or recovery artifact.
 
 ```sh
 gh attestation verify Paseo-<version>-arm64.deb -R uwoobeat/paseo-arm64
@@ -44,4 +54,4 @@ trust base and verify attestations when installing by hand.
 
 This is a personal rebuild, not a Paseo release. Report Paseo bugs upstream. Paseo is
 licensed under Apache-2.0 (copy attached to every release as `LICENSE-paseo.txt`). The files
-in this repository (workflow and README) are under Apache-2.0 as well.
+in this repository (workflow, scripts and README) are under Apache-2.0 as well.
